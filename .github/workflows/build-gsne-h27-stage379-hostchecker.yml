@@ -1,0 +1,71 @@
+name: GSNE H27 Stage379 official Host Checker
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify diagnostic SDK source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $archive = 'GSNE_H27_STAGE379_HOSTCHECKER_SOURCE.zip'
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hash | Out-File logs/source-sha256.txt
+          if ($hash -ne 'dad288850f9768c558a36954e894a976bf2de2afa99afaa20d48c2b70264c5f1') { throw 'Source ZIP SHA mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath work
+          python -c "import pathlib,hashlib; r=pathlib.Path('work'); a=[(h,n) for h,n in (line.split('  ',1) for line in (r/'SDK_SHA256SUMS.txt').read_text().splitlines())]; assert all(hashlib.sha256((r/'sdk'/n).read_bytes()).hexdigest()==h for h,n in a); print('SDK source verified',len(a))" 2>&1 | Tee-Object logs/source-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'SDK source verify failed' }
+      - name: Configure and build official examples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S work/sdk -B build -G 'Visual Studio 17 2022' -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=ON -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=ON -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF -DSMTG_USE_STATIC_CRT=ON 2>&1 | Tee-Object logs/configure.log
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build build --config Release --target host-checker sync-delay --parallel 4 2>&1 | Tee-Object logs/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build or automatic validator failed' }
+          New-Item -ItemType Directory -Force evaluation | Out-Null
+          foreach ($name in @('host-checker','sync-delay')) {
+            $bundle = "build/VST3/Release/$name.vst3"
+            if (!(Test-Path "$bundle/Contents/x86_64-win/$name.vst3")) { throw "Missing Windows module $bundle" }
+            Copy-Item -Recurse $bundle evaluation
+          }
+          Get-ChildItem evaluation -File -Recurse | Get-FileHash -Algorithm SHA256 | Format-List | Out-File logs/evaluation-sha256.txt
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: GSNE-H27-Stage379-hostchecker-windows-x64
+          path: evaluation/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: GSNE-H27-Stage379-hostchecker-windows-logs
+          path: logs/
+          if-no-files-found: error
+  linux-deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch Debian 13 development dependency closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p debs logs
+          docker run --rm -v "$PWD/debs:/out" debian:13 bash -ec 'apt-get update; apt-get install -y --download-only --no-install-recommends libx11-dev libxcb1-dev libxcb-util-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libglib2.0-dev libcairo2-dev libpango1.0-dev libfontconfig-dev libfreetype-dev libwayland-dev wayland-protocols libsqlite3-dev libatkmm-1.6-dev; cp /var/cache/apt/archives/*.deb /out/; cd /out; sha256sum *.deb > SHA256SUMS.txt' 2>&1 | tee logs/debian-deps.log
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: GSNE-H27-Stage379-vstgui-debian13-deps
+          path: debs/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: GSNE-H27-Stage379-debian-deps-logs
+          path: logs/
